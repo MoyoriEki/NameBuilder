@@ -4,7 +4,7 @@
      フル解像度だと1枚35MBになり、Androidではすぐ落ちる。ネームの塗り・影・白なら半分で足りる
    - 座標は呼ぶ側ではページ座標(page-px)で渡す。pageCtx() が RS 倍の変換を付ける
    ============================================================ */
-import { rasterSource, RS } from './ink.js?v=32';
+import { rasterSource, RS } from './ink.js?v=33';
 
 export { RS };
 
