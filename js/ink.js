@@ -226,24 +226,76 @@ const DRAW_ORDER = [0, 2, 1, 3]; // 描く順(文字は最後に別扱い)。影
  *  skip: 描かない線の Set(動かしている最中の線など)。
  *  opt.swap: 画像の段の差し替え(Map: 段の画像 → 代わりに描く物。囲んで動かしている間の穴あき画像)。
  *  opt.live: 描いている最中の塗り・影・白の線 { st, erase, box }。その段の画像とまとめて(グループにして)から重ねる。
- *            影の乗算が、描きかけの線と既にある影の重なりで二重に掛からないように */
+ *            影の乗算が、描きかけの線と既にある影の重なりで二重に掛からないように。
+ *  opt.region: 描き直す範囲(page座標)。画像の段はこの範囲の画素だけ読む(一部だけ描き直すとき。段の画像まるごとを
+ *            扱うと、直前に書き換えた画像ではブラウザが毎回まるごと写し直すので重い)。
+ *  opt.cut: 消しゴムの部分消しで当たった塗り { fills:Set, circles:[[x,y,r]] }。離すまでは、その塗りだけを円で抜いて描く */
 export function drawStrokes(ctx, strokes, thicken = 0, skip = null, opt = null) {
   const bands = [null, null, null, null, null];
   for (const st of strokes) {
     if (skip && skip.has(st)) continue;
     (bands[bandOf(st)] ||= []).push(opt?.swap?.get(st) || st);
   }
+  const region = opt?.region || null, cut = opt?.cut || null;
+  const one = (st) => {
+    if (cut && cut.fills.has(st)) drawCutFill(ctx, st, cut.circles, region);
+    else drawStroke(ctx, st, thicken, region);
+  };
   const liveBand = opt?.live ? bandOf(opt.live.st) : -1;
   for (const b of DRAW_ORDER) {
     if (b === liveBand) { drawLiveGroup(ctx, bands[b] || [], opt.live); continue; }
-    if (bands[b]) for (const st of bands[b]) drawStroke(ctx, st, thicken);
+    if (bands[b]) for (const st of bands[b]) one(st);
   }
   const text = bands[4];
   if (!text) return;
   // 文字レイヤーの塗り(フキダシの中など)は文字より下に。文字の線が塗りに隠れないように
-  for (const st of text) if (st.k === 'f') drawStroke(ctx, st, thicken);
+  for (const st of text) if (st.k === 'f') one(st);
   for (const st of text) if (st.b > 0 && st.k !== 'f') drawBorder(ctx, strokePath(st), st.b);
   for (const st of text) if (st.k !== 'f') drawStroke(ctx, st, thicken);
+}
+/** 作業用の小さなキャンバス(大きくするだけで縮めない) */
+function scratch(cv, w, h) {
+  if (!cv) cv = document.createElement('canvas');
+  if (cv.width < w || cv.height < h) { cv.width = Math.max(cv.width, w); cv.height = Math.max(cv.height, h); }
+  return cv;
+}
+/** page座標の矩形 → 今の変換での、キャンバスの画素に揃えた矩形 [x0,y0,x1,y1](キャンバスの外は切る) */
+function deviceRect(ctx, b) {
+  const m = ctx.getTransform();
+  const x0 = Math.max(0, Math.floor(m.a * b[0] + m.e)), y0 = Math.max(0, Math.floor(m.d * b[1] + m.f));
+  const x1 = Math.min(ctx.canvas.width, Math.ceil(m.a * b[2] + m.e)), y1 = Math.min(ctx.canvas.height, Math.ceil(m.d * b[3] + m.f));
+  return [x0, y0, x1, y1];
+}
+/** 消しゴムで当たった塗り(離すまで): 別のキャンバスに塗りを描き、当たった円を抜いてから重ねる。
+ *  まとめて描いた絵(キャッシュ)から円を抜くと、塗りの上下の線や段まで消えて見えるので、塗りだけを抜く */
+let cutCv = null;
+function drawCutFill(ctx, st, circles, region) {
+  let [x0, y0, x1, y1] = bbox(st);
+  if (region) { x0 = Math.max(x0, region[0]); y0 = Math.max(y0, region[1]); x1 = Math.min(x1, region[2]); y1 = Math.min(y1, region[3]); }
+  if (x1 <= x0 || y1 <= y0) return;
+  const [dx0, dy0, dx1, dy1] = deviceRect(ctx, [x0, y0, x1, y1]);
+  const w = dx1 - dx0, h = dy1 - dy0;
+  if (w <= 0 || h <= 0) return;
+  const m = ctx.getTransform();
+  cutCv = scratch(cutCv, w, h);
+  const g = cutCv.getContext('2d');
+  g.setTransform(1, 0, 0, 1, 0, 0);
+  g.clearRect(0, 0, w, h);
+  g.setTransform(m.a, m.b, m.c, m.d, m.e - dx0, m.f - dy0);
+  drawStroke(g, st);
+  g.globalCompositeOperation = 'destination-out';
+  g.beginPath();
+  for (const [cx, cy, r] of circles) {
+    if (cx + r < x0 || cx - r > x1 || cy + r < y0 || cy - r > y1) continue;
+    g.moveTo(cx + r, cy);
+    g.arc(cx, cy, r, 0, Math.PI * 2);
+  }
+  g.fill();
+  g.globalCompositeOperation = 'source-over';
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(cutCv, 0, 0, w, h, dx0, dy0, w, h);
+  ctx.restore();
 }
 /** 新しい線を足した配列を返す。並びは [塗り | 影 | 線画 | 白 | 文字] に保つ。
  *  それぞれの段のいちばん上に入れる。bottom=true なら段のいちばん下に入れる(背面へ・画像の取り込み) */
@@ -305,6 +357,8 @@ export function makeImage(blob, x0, y0, x1, y1) {
    - 編集するたびに新しいオブジェクト(新しいキャンバス)を作る。古いオブジェクトは取り消し用に PNG だけ持つ
    - 表示・編集には cv(キャンバス)、無ければ img(PNG)を展開した ImageBitmap を使う */
 export const isRaster = (st) => st.k === 'r';
+/** 段の画像の解像度(ページに対する倍率)。2508×3541 → 1254×1771 */
+export const RS = 0.5;
 /** 画像の段のオブジェクトを作る。L: 'u' | 's' | 'h'、cv: キャンバス、W,H: ページの大きさ */
 export function makeRaster(L, cv, W, H) {
   return { c: '#000000', w: 0, t: 0, k: 'r', [L]: 1, p: new Float32Array([0, 0, 0, W, H, 0]), img: null, cv };
@@ -319,9 +373,60 @@ export function rasterSource(st) {
 export function startEncode(st, force = false) {
   if (force) { st.img = null; st.enc = null; }
   if (st.img || st.enc || !st.cv) return st.enc;
-  const cv = st.cv, gen = (st.gen = (st.gen || 0) + 1);
-  st.enc = new Promise((res) => cv.toBlob((b) => { if (st.gen === gen) st.img = b; res(b); }, 'image/png'));
+  const gen = (st.gen = (st.gen || 0) + 1);
+  st.enc = encodePng(st.cv).then((b) => { if (st.gen === gen) st.img = b; return b; });
   return st.enc;
+}
+/* PNG にする: toBlob はメインスレッドで圧縮するので、段の大きさ(1254×1771)だと 40ms 以上止まる(実機ではもっと)。
+   画素を ImageBitmap に写して(呼んだ時点の画素。この後キャンバスを変えてもよい)ワーカーに渡し、そこで圧縮する。
+   ワーカー・OffscreenCanvas が使えなければ toBlob */
+let pngWorker = null, pngSeq = 0;
+const pngWait = new Map();
+// ワーカーの中のキャンバスは使い回す(毎回作ると、段1枚ぶん(9MB)のゴミが描くたびに出る)。1枚ずつ順に処理する
+const PNG_WORKER_SRC = `let oc = null, g = null, chain = Promise.resolve();
+onmessage = (e) => { chain = chain.then(() => run(e.data)); };
+async function run({ id, bm }) {
+  try {
+    if (!oc || oc.width !== bm.width || oc.height !== bm.height) { oc = new OffscreenCanvas(bm.width, bm.height); g = oc.getContext('2d'); }
+    g.clearRect(0, 0, oc.width, oc.height);
+    g.drawImage(bm, 0, 0);
+    bm.close();
+    postMessage({ id, blob: await oc.convertToBlob({ type: 'image/png' }) });
+  } catch (err) { try { bm.close(); } catch (_) {} postMessage({ id, error: String(err) }); }
+}`;
+function pngByToBlob(cv) {
+  return new Promise((res) => cv.toBlob(res, 'image/png'));
+}
+function encodePng(cv) {
+  if (pngWorker === false || typeof OffscreenCanvas === 'undefined' || typeof Worker === 'undefined' || typeof createImageBitmap === 'undefined') {
+    return pngByToBlob(cv);
+  }
+  if (!pngWorker) {
+    try {
+      pngWorker = new Worker(URL.createObjectURL(new Blob([PNG_WORKER_SRC], { type: 'text/javascript' })));
+      pngWorker.onmessage = (e) => {
+        const w = pngWait.get(e.data.id);
+        if (!w) return;
+        pngWait.delete(e.data.id);
+        if (e.data.blob) w.res(e.data.blob); else w.fallback();
+      };
+      pngWorker.onerror = () => {
+        // ワーカーが動かない環境: 待っている物も含めて toBlob に切り替える
+        pngWorker = false;
+        for (const w of pngWait.values()) w.fallback();
+        pngWait.clear();
+      };
+    } catch (_) { pngWorker = false; return pngByToBlob(cv); }
+  }
+  let bmp;
+  try { bmp = createImageBitmap(cv); } catch (_) { return pngByToBlob(cv); }
+  return bmp.then((bm) => new Promise((res) => {
+    const id = ++pngSeq;
+    // 失敗したら、その時点の画素ではなくなるが toBlob で作る(保存できないよりよい)
+    pngWait.set(id, { res, fallback: () => { pngByToBlob(cv).then(res); } });
+    if (pngWorker) pngWorker.postMessage({ id, bm }, [bm]);
+    else { pngWait.delete(id); pngByToBlob(cv).then(res); }
+  }), () => pngByToBlob(cv));
 }
 /** 保存・同期用の PNG(できるまで待つ) */
 export async function rasterBlob(st) {
@@ -360,7 +465,24 @@ export async function persistStrokes(strokes) {
   }
   return out;
 }
-function drawRaster(ctx, st) {
+/** 画像 src を (x, y, w, h) に描く。region(同じ座標系の矩形)があれば、その範囲の画素だけを読む。
+ *  直前に書き換えた大きな画像(段の画像・ページのキャッシュ)をまるごと描くと、切り抜いていても毎回画像全体を
+ *  扱うのでとても重い。読む範囲は まわり8画素ぶん広げ、8の倍数に揃える(拡大・縮小の補間が、まるごと描いたときと
+ *  同じ画素を見るように。ずれると描き直した所の境目に筋が出る) */
+const SRC_MARGIN = 8;
+export function drawImageIn(ctx, src, x, y, w, h, region = null) {
+  if (!region) { ctx.drawImage(src, x, y, w, h); return; }
+  const kx = src.width / w, ky = src.height / h, M = SRC_MARGIN;
+  const sx0 = Math.max(0, Math.floor(((region[0] - x) * kx - M) / M) * M);
+  const sy0 = Math.max(0, Math.floor(((region[1] - y) * ky - M) / M) * M);
+  const sx1 = Math.min(src.width, Math.ceil(((region[2] - x) * kx + M) / M) * M);
+  const sy1 = Math.min(src.height, Math.ceil(((region[3] - y) * ky + M) / M) * M);
+  if (sx1 > sx0 && sy1 > sy0) ctx.drawImage(src, sx0, sy0, sx1 - sx0, sy1 - sy0, x + sx0 / kx, y + sy0 / ky, (sx1 - sx0) / kx, (sy1 - sy0) / ky);
+}
+/** 画像の段を描く。region(page座標)があれば、その範囲の画素だけを読む。
+ *  段の1画素 = ページの 1/RS 画素(塗るときと同じ倍率)で置く。ページの大きさ(2508×3541)に引き伸ばすと
+ *  縦がわずかに(1771画素 → 1770.5画素ぶん)縮んで補間がかかり、一部だけ描き直した所と継ぎ目が出る */
+function drawRaster(ctx, st, region = null) {
   const src = rasterSource(st);
   if (!src) return;
   const p = st.p;
@@ -368,7 +490,7 @@ function drawRaster(ctx, st) {
   if (st.s) ctx.globalCompositeOperation = 'multiply';
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  ctx.drawImage(src, p[0], p[1], p[3] - p[0], p[4] - p[1]);
+  drawImageIn(ctx, src, p[0], p[1], src.width / RS, src.height / RS, region);
   ctx.restore();
 }
 /** 線(輪郭・塗り・粒)を、段の画像に焼き込む形で描く。段の重ね方(乗算)は使わず、ふつう/消す(erase)で */
@@ -407,7 +529,7 @@ function drawLiveGroup(ctx, band, live) {
   g.setTransform(m.a, m.b, m.c, m.d, m.e - dx0, m.f - dy0);
   // 段の中は普通に重ねる(画像の段も、まだ焼き込んでいない前の版の線も)
   for (const st of band) {
-    if (st.k === 'r') { const src = rasterSource(st); if (src) g.drawImage(src, st.p[0], st.p[1], st.p[3] - st.p[0], st.p[4] - st.p[1]); }
+    if (st.k === 'r') { const src = rasterSource(st); if (src) g.drawImage(src, st.p[0], st.p[1], src.width / RS, src.height / RS); }
     else paintInto(g, st);
   }
   paintInto(g, live.st, live.erase);
@@ -424,8 +546,8 @@ const hasStyle = (st) => st.s || st.bl > 0 || (st.a !== undefined && st.a < 1);
 
 /** thicken: 輪郭をこの太さで縁取って太らせる(縮小サムネ用)。
  *  影は乗算で重ねる。ぼかしはブラウザの blur で(変換行列が効かないので倍率を掛ける)。濃さは半透明で */
-export function drawStroke(ctx, st, thicken = 0) {
-  if (st.k === 'r') { drawRaster(ctx, st); return; }
+export function drawStroke(ctx, st, thicken = 0, region = null) {
+  if (st.k === 'r') { drawRaster(ctx, st, region); return; }
   if (!hasStyle(st)) { drawBody(ctx, st, thicken); return; }
   ctx.save();
   if (st.s) ctx.globalCompositeOperation = 'multiply';
@@ -480,6 +602,39 @@ export function drawLiveStroke(ctx, st, points, last = false, under = null) {
   if (isOpacityStroke(st)) { fillGroups(ctx, buildGroups(st, points), 0); return; }
   const path = livePath(st, points, last);
   if (st.x && st.b > 0) { drawBorder(ctx, path, st.b); under?.(); }
+  ctx.fillStyle = st.c;
+  ctx.fill(path);
+}
+
+/** 文字ペンの描画中の線(フチあり)を、画面の上の重ねキャンバスに描く。
+ *  ページの文字レイヤーは 塗り → フチ → 中身 の順なので、描いている線のフチは、既にある文字の中身より下・塗りより上。
+ *  フチを別のキャンバスに描き、その上(フチのある所だけ = source-atop)に近くの文字の中身を描き直してから重ね、
+ *  最後に描いている線の中身を描く。文字レイヤーの塗りは描き直さない(描き直すと、塗りより前に書いた文字を覆って
+ *  描いている間だけ文字が消えて見えた)。near: 描いている線の近くにある文字の線(塗りは除く) */
+let textCv = null;
+export function drawLiveText(ctx, st, points, near) {
+  const path = livePath(st, points, false);
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of points) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  const pad = st.w + st.b + 2;
+  const [dx0, dy0, dx1, dy1] = deviceRect(ctx, [x0 - pad, y0 - pad, x1 + pad, y1 + pad]);
+  const w = dx1 - dx0, h = dy1 - dy0;
+  if (w > 0 && h > 0) {
+    const m = ctx.getTransform();
+    textCv = scratch(textCv, w, h);
+    const g = textCv.getContext('2d');
+    g.setTransform(1, 0, 0, 1, 0, 0);
+    g.clearRect(0, 0, w, h);
+    g.setTransform(m.a, m.b, m.c, m.d, m.e - dx0, m.f - dy0);
+    drawBorder(g, path, st.b);
+    g.globalCompositeOperation = 'source-atop';
+    for (const q of near) drawStroke(g, q);
+    g.globalCompositeOperation = 'source-over';
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.drawImage(textCv, 0, 0, w, h, dx0, dy0, w, h);
+    ctx.restore();
+  }
   ctx.fillStyle = st.c;
   ctx.fill(path);
 }
@@ -586,6 +741,32 @@ export function eraseSplit(st, x, y, r) {
   return pieces
     .filter((a) => a.length >= 6)
     .map((a) => ({ ...st, p: new Float32Array(a) }));
+}
+
+/** 部分消しで線 st を円(中心の並び circles・半径 r)で切ったとき、見た目が変わる範囲(page座標)。
+ *  消えた所は円のまわり(線の太さぶん)。残った所の輪郭は、切れ目の前後の数点だけ形が変わる
+ *  (輪郭は前後の点の向きで決まるので)。線の外接矩形まるごとより狭いので、描き直しが軽い */
+export function splitBox(st, circles, r) {
+  const p = st.p, n = p.length / 3, pad = st.w + 2, rr = (r + pad) ** 2, K = 3;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  const addPt = (i) => {
+    const x = p[i * 3], y = p[i * 3 + 1];
+    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+  };
+  for (const [cx, cy] of circles) {
+    if (cx - r - pad < x0) x0 = cx - r - pad; if (cx + r + pad > x1) x1 = cx + r + pad;
+    if (cy - r - pad < y0) y0 = cy - r - pad; if (cy + r + pad > y1) y1 = cy + r + pad;
+  }
+  for (let i = 0; i < n; i++) {
+    const a = Math.max(0, i - 1);
+    let near = false;
+    for (const [cx, cy] of circles) {
+      if (segDist2(cx, cy, p[a * 3], p[a * 3 + 1], p[i * 3], p[i * 3 + 1]) <= rr) { near = true; break; }
+    }
+    if (!near) continue;
+    for (let j = Math.max(0, a - K); j <= Math.min(n - 1, i + K); j++) addPt(j);
+  }
+  return [x0 - pad, y0 - pad, x1 + pad, y1 + pad];
 }
 
 /** 消しゴムのドラッグ1区間(前回位置→今回位置)を、半径の半分刻みで補間した円の列にする */

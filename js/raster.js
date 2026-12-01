@@ -4,9 +4,9 @@
      フル解像度だと1枚35MBになり、Androidではすぐ落ちる。ネームの塗り・影・白なら半分で足りる
    - 座標は呼ぶ側ではページ座標(page-px)で渡す。pageCtx() が RS 倍の変換を付ける
    ============================================================ */
-import { rasterSource } from './ink.js?v=31';
+import { rasterSource, RS } from './ink.js?v=32';
 
-export const RS = 0.5;
+export { RS };
 
 /** 空の段のキャンバス(ページの大きさ W×H に対して RS 倍) */
 export function layerCanvas(W, H) {
@@ -31,18 +31,15 @@ export function pageCtx(cv) {
   return g;
 }
 
-/** 消しゴム: 円(x, y, r)の中を消す */
-export function eraseDab(cv, x, y, r) {
+/** 消しゴム: 形 path(page座標。1フレーム分の円をまとめた物)の中を消す */
+export function erasePath(cv, path) {
   const g = pageCtx(cv);
   g.save();
   g.globalCompositeOperation = 'destination-out';
-  g.beginPath();
-  g.arc(x, y, r, 0, Math.PI * 2);
   g.fillStyle = '#000';
-  g.fill();
+  g.fill(path);
   g.restore();
 }
-
 /* ぼかし: 円(x, y, r)の中を、強さ sigma(page-px)でぼかす。
    円のふちに向かって効きを弱める(継ぎ目が出ないように)。何度もこすると、よりぼける。
    元の画素と、ぼかした画素を、効き m で混ぜる: 元×(1−m) + ぼかし×m。
