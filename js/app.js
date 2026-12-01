@@ -6,15 +6,15 @@
    - 描画中の線だけは重ねキャンバス(#live)に描き、
      ペンを離したらページのキャッシュへ焼き込む
    ============================================================ */
-import * as db from './db.js?v=31';
-import { drawStroke, drawStrokes, addStrokes, drawLiveStroke, isOpacityStroke, opacityAt, bbox, bboxHit, hitStroke, eraseSplit, sweep,
+import * as db from './db.js?v=32';
+import { drawStroke, drawStrokes, drawImageIn, addStrokes, drawLiveStroke, drawLiveText, isOpacityStroke, opacityAt, bbox, bboxHit, hitStroke, eraseSplit, splitBox, sweep,
   fractionInPoly, topStrokeAt, unionBox, transformStroke, pointInPoly, strokePath,
   ensureImages, setImageReady, makeImage, sprayer, seededRandom, primeDots,
-  makeRaster, rasterSource, startEncode, releaseRaster, adoptRasters, persistStrokes, paintInto } from './ink.js?v=31';
-import { layerCanvas, copyLayer, pageCtx, eraseDab, blurDab, extractPoly, clearPoly, pasteFloat } from './raster.js?v=31';
-import { bucketFill, polygonFill, subtractCircles } from './fill.js?v=31';
-import { pngWithDpi, makeZip } from './zip.js?v=31';
-import * as cloud from './cloud.js?v=31';
+  makeRaster, rasterSource, startEncode, releaseRaster, adoptRasters, persistStrokes, paintInto } from './ink.js?v=32';
+import { RS, layerCanvas, copyLayer, pageCtx, erasePath, blurDab, extractPoly, clearPoly, pasteFloat } from './raster.js?v=32';
+import { bucketFill, bucketPixels, polygonFill, subtractCircles } from './fill.js?v=32';
+import { pngWithDpi, makeZip } from './zip.js?v=32';
+import * as cloud from './cloud.js?v=32';
 
 const PAGE_W = 2508, PAGE_H = 3541, DPI = 350;
 const GAP = 140;                 // ページ間の隙間(page-px)
@@ -137,20 +137,29 @@ let E = null; // { doc, pages:Map, undo:[], redo:[], dirty:Set, docDirty, saveTi
 const caches = new Map(); // pageId -> { canvas, ctx, scale, rev, used }
 
 function newEditorState(doc) {
-  return { doc, pages: new Map(), undo: [], redo: [], dirty: new Set(), docDirty: false, saveTimer: 0, saving: null };
+  return { doc, pages: new Map(), undo: [], redo: [], dirty: new Set(), docDirty: false, saveTimer: 0, saving: null,
+    thumbDirty: new Set(), thumbTimer: 0 };
 }
 function pageState(id) {
   let ps = E.pages.get(id);
   if (!ps) { ps = { strokes: null, loading: null, rev: 0 }; E.pages.set(id, ps); }
   return ps;
 }
-/** 画像の読み込み(デコード)が終わったら、画像のあるページを描き直す */
-setImageReady(() => {
-  if (!E) return;
-  for (const ps of E.pages.values()) {
-    if (ps.strokes?.some((st) => st.k === 'i' || st.k === 'r')) ps.rev++;
+/** 画像の読み込み(デコード)が終わったら、その画像を使っているページの、その範囲だけ描き直す。
+ *  (前は画像のあるページを全部まるごと描き直していて、めくるたびに隣のページの塗り・影・白の展開のたびに
+ *  今のページを2〜3回まるごと描き直していた) */
+setImageReady((st) => {
+  if (!E || !st?.img) return;
+  let any = false;
+  for (const [id, ps] of E.pages) {
+    if (!ps.strokes) continue;
+    const hits = ps.strokes.filter((q) => q.img === st.img);
+    if (!hits.length) continue;
+    const c = caches.get(id);
+    if (c && c.rev === ps.rev) redrawRegion(c, ps.strokes, unionBox(hits), ps);
+    any = true;
   }
-  requestRender();
+  if (any) requestRender();
 });
 function ensureLoaded(id) {
   const ps = pageState(id);
@@ -442,20 +451,27 @@ function buildCache(id, ps, scale) {
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.clearRect(0, 0, w, h);
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  drawStrokes(ctx, ps.strokes, 0, ps.hidden, ps.swap ? { swap: ps.swap } : null);
-  applyCuts(ctx, id);
+  drawStrokes(ctx, ps.strokes, 0, ps.hidden, drawOpts(id, ps));
   c.rev = ps.rev;
   return c;
 }
+/** 描くときの追加情報: 囲んで動かしている間の段の差し替え(swap)・消しゴムで当たった塗り(cut)・描き直す範囲(region) */
+function drawOpts(id, ps, region = null) {
+  const cut = erasing?.cuts.get(id) || null;
+  if (!ps.swap && !cut && !region) return null;
+  return { swap: ps.swap || null, cut, region };
+}
 
-/** キャッシュの一部(b: page座標の矩形)だけ描き直す。消しゴム用。
+/** キャッシュの一部(b: page座標の矩形)だけ描き直す。
  *  切り抜きはキャッシュの画素の境目に揃える。端の画素が半端に残ると、そこに乗算の影が
- *  二重に掛かって濃い筋になる(普通の線でも縁が少し濃くなる) */
-function redrawRegion(c, strokes, b) {
+ *  二重に掛かって濃い筋になる(普通の線でも縁が少し濃くなる)。
+ *  画像の段は、その範囲の画素だけ読む(段の画像まるごとを描くと、直前に書き換えた画像ではとても重い) */
+function redrawRegion(c, strokes, b, ps = null) {
   const ctx = c.ctx, k = c.scale;
   const px0 = Math.max(0, Math.floor((b[0] - 2) * k)), py0 = Math.max(0, Math.floor((b[1] - 2) * k));
   const px1 = Math.min(c.canvas.width, Math.ceil((b[2] + 2) * k)), py1 = Math.min(c.canvas.height, Math.ceil((b[3] + 2) * k));
   if (px1 <= px0 || py1 <= py0) return;
+  ps ||= pageState(c.id);
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.beginPath();
@@ -463,14 +479,24 @@ function redrawRegion(c, strokes, b) {
   ctx.clip();
   ctx.clearRect(px0, py0, px1 - px0, py1 - py0);
   ctx.setTransform(k, 0, 0, k, 0, 0);
-  const x0 = px0 / k, y0 = py0 / k, x1 = px1 / k, y1 = py1 / k;
-  drawStrokes(ctx, strokes.filter((st) => bboxHit(bbox(st), x0, y0, x1, y1)));
-  applyCuts(ctx, c.id);
+  const r = [px0 / k, py0 / k, px1 / k, py1 / k];
+  drawStrokes(ctx, strokes.filter((st) => bboxHit(bbox(st), r[0], r[1], r[2], r[3])), 0, ps.hidden, drawOpts(c.id, ps, r));
   ctx.restore();
 }
+/** ページの中身が box(page座標)の所だけ変わった後に呼ぶ: キャッシュが変わる前の中身と合っていれば(fresh)
+ *  その範囲だけ描き直して新しい rev に合わせる。合っていなければ次の描画でまるごと作り直される */
+function refreshCache(pageId, fresh, box) {
+  const c = caches.get(pageId), ps = pageState(pageId);
+  if (!c || !fresh || !box) return false;
+  redrawRegion(c, ps.strokes, box, ps);
+  c.rev = ps.rev;
+  return true;
+}
+const isFresh = (pageId) => { const c = caches.get(pageId); return !!c && c.rev === pageState(pageId).rev; };
 
-/** ページ i を world座標 (ox, oy) を左上にして描く */
-function drawPage(ctx, i, ox, oy, k) {
+/** ページ i を world座標 (ox, oy) を左上にして描く。
+ *  only(page座標の矩形)があれば、その範囲だけ描けばよい(paintView から。切り抜きは呼ぶ側) */
+function drawPage(ctx, i, ox, oy, k, only = null) {
   const id = E.doc.pages[i];
   const z = cam.z;
   ctx.save();
@@ -493,8 +519,9 @@ function drawPage(ctx, i, ox, oy, k) {
 
   if (!interacting && k > c.scale * 1.05) {
     // 等倍を超えて拡大しているときは、見えている範囲の線をベクターのまま直接描く(滲まない)
-    const vx0 = cam.x - ox, vy0 = cam.y - oy;
-    const vx1 = vx0 + viewW / z, vy1 = vy0 + viewH / z;
+    let vx0 = cam.x - ox, vy0 = cam.y - oy;
+    let vx1 = vx0 + viewW / z, vy1 = vy0 + viewH / z;
+    if (only) { vx0 = Math.max(vx0, only[0]); vy0 = Math.max(vy0, only[1]); vx1 = Math.min(vx1, only[2]); vy1 = Math.min(vy1, only[3]); }
     ctx.save();
     ctx.translate(ox, oy);
     ctx.beginPath();
@@ -502,11 +529,11 @@ function drawPage(ctx, i, ox, oy, k) {
     ctx.clip();
     const hid = ps.hidden;
     drawStrokes(ctx, ps.strokes.filter((st) => (!hid || !hid.has(st)) && bboxHit(bbox(st), vx0, vy0, vx1, vy1)), 0, null,
-      ps.swap ? { swap: ps.swap } : null);
-    applyCuts(ctx, id);
+      drawOpts(id, ps, [vx0, vy0, vx1, vy1]));
     ctx.restore();
   } else {
-    ctx.drawImage(c.canvas, ox, oy, PAGE_W, PAGE_H);
+    // キャッシュの1画素 = ページの 1/scale 画素(描いたときと同じ倍率)で置く
+    drawImageIn(ctx, c.canvas, ox, oy, c.canvas.width / c.scale, c.canvas.height / c.scale, only);
   }
 }
 
@@ -572,6 +599,32 @@ function render() {
   if (sel || selOp || selShown) drawLive();
 }
 
+/** 画面のうち、ページ pageId の box(page座標)の所だけを描き直す(消しゴム・ぼかしをなぞっている間)。
+ *  切り抜きは画面の画素の境目に揃え、中は render と同じ描き方なので、まるごと描き直したときと同じ絵になる。
+ *  まるごと描き直す予定がある・めくり中・選択を動かしている間などは、まるごとに任せる */
+function paintView(pageId, box) {
+  if (!E || renderQueued) return;
+  const i = E.doc.pages.indexOf(pageId);
+  const [i0, i1] = visibleRange();
+  if (i < i0 || i > i1 || flip.dx || flip.anim || sel?.lift || (drawing && isOpacityStroke(drawing.st))) { requestRender(); return; }
+  const ctx = viewCtx, k = cam.z * dpr, top = i * PITCH;
+  const sx0 = Math.max(0, Math.floor((box[0] - cam.x) * k) - 1), sy0 = Math.max(0, Math.floor((box[1] + top - cam.y) * k) - 1);
+  const sx1 = Math.min(viewCv.width, Math.ceil((box[2] - cam.x) * k) + 1), sy1 = Math.min(viewCv.height, Math.ceil((box[3] + top - cam.y) * k) + 1);
+  if (sx1 <= sx0 || sy1 <= sy0) return;
+  ctx.save();
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.beginPath();
+  ctx.rect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+  ctx.clip();
+  ctx.fillStyle = DESK;
+  ctx.fillRect(sx0, sy0, sx1 - sx0, sy1 - sy0);
+  ctx.setTransform(k, 0, 0, k, -cam.x * k, -cam.y * k);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  drawPage(ctx, i, 0, top, k, [sx0 / k + cam.x, sy0 / k + cam.y - top, sx1 / k + cam.x, sy1 / k + cam.y - top]);
+  ctx.restore();
+}
+
 /** 見えていないページのキャッシュとストロークを手放す */
 function housekeep(i0, i1) {
   const visible = new Set(E.doc.pages.slice(Math.max(0, i0 - 1), i1 + 2));
@@ -593,7 +646,7 @@ function housekeep(i0, i1) {
       return i >= i0 - 3 && i <= i1 + 3;
     };
     for (const [id, ps] of loaded) {
-      if (near(id) || E.dirty.has(id) || drawing?.pageId === id || sel?.pageId === id) continue;
+      if (near(id) || E.dirty.has(id) || E.thumbDirty.has(id) || drawing?.pageId === id || sel?.pageId === id) continue;
       for (const st of ps.strokes) releaseRaster(st); // 塗り・影・白の画素も手放す(PNG は残る)
       ps.strokes = null;
       ps.rev++;
@@ -653,13 +706,16 @@ function drawLive() {
     tctx.clip();
     const pts = drawing.pred.length ? drawing.pts.concat(drawing.pred) : drawing.pts;
     if (isRasterLayer(layerOf(drawing.st))) drawRasterLive(tctx, drawing, pts);
-    else {
-      // 文字ペン: 描いている線のフチが、もう書いてある文字を隠さないように中身を描き直す
-      const under = drawing.st.x ? () => {
-        for (const st of pageState(drawing.pageId).strokes || []) if (st.x) drawStroke(tctx, st);
-      } : null;
-      drawLiveStroke(tctx, drawing.st, pts, false, under);
-    }
+    else if (drawing.st.x && drawing.st.b > 0) {
+      // 文字ペン: 描いている線のフチが、もう書いてある文字を隠さないよう、近くの文字の中身をフチの上にだけ描き直す
+      // (文字レイヤーの塗りは描き直さない)
+      let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+      for (const [x, y] of pts) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+      const pad = drawing.st.w + drawing.st.b + 2;
+      const near = (pageState(drawing.pageId).strokes || [])
+        .filter((st) => st.x && st.k !== 'f' && bboxHit(bbox(st), x0 - pad, y0 - pad, x1 + pad, y1 + pad));
+      drawLiveText(tctx, drawing.st, pts, near);
+    } else drawLiveStroke(tctx, drawing.st, pts, false);
     tctx.restore();
     if (settings.lowLatency) inkCv.style.visibility = 'visible';
   }
@@ -756,7 +812,10 @@ async function applyHistory(ent, back) {
     for (const e of ent) {
       const next = target(e), prev = pageState(e.pageId).strokes || (back ? e.after : e.before);
       adoptRasters(next);
+      const fresh = isFresh(e.pageId) && !!pageState(e.pageId).strokes;
       if (setPageStrokes(e.pageId, next)) {
+        // 変わった所だけ描き直す(まるごと描き直すと実機では1回0.5秒ほどかかる)
+        refreshCache(e.pageId, fresh, diffBox(prev, next, e.rbox));
         retireRasters(prev, next);
         revealPage(e.pageId);
       }
@@ -781,6 +840,24 @@ function redo() {
   E.undo.push(ent);
   applyHistory(ent, false).then(() => toast('やり直した'));
 }
+/** 2つの線の並びで、見た目が変わる所の外接矩形(page座標)。
+ *  画像の段が入れ替わっていれば rbox(段の画素が変わった範囲。分からなければページ全体)。
+ *  変わっていなければ null、並べ替えだけのときはページ全体 */
+const FULL_BOX = [0, 0, PAGE_W, PAGE_H];
+function diffBox(before, after, rbox = null) {
+  if (before === after) return null;
+  const a = new Set(before), b = new Set(after);
+  let box = null;
+  const add = (q) => { box = box ? [Math.min(box[0], q[0]), Math.min(box[1], q[1]), Math.max(box[2], q[2]), Math.max(box[3], q[3])] : q.slice(); };
+  for (const st of before) if (!b.has(st)) add(st.k === 'r' ? rbox || FULL_BOX : bbox(st));
+  for (const st of after) if (!a.has(st)) add(st.k === 'r' ? rbox || FULL_BOX : bbox(st));
+  if (box) return box;
+  if (before.length === after.length && before.every((st, i) => st === after[i])) return null;
+  return FULL_BOX;
+}
+const unionOf = (a, b) => (!a ? b && b.slice() : !b ? a.slice()
+  : [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[2], b[2]), Math.max(a[3], b[3])]);
+
 /** ページから外れた塗り・影・白の画像の、表示用の画素を手放す */
 function retireRasters(before, after) {
   if (!before) return;
@@ -815,12 +892,16 @@ function scheduleSave() {
   clearTimeout(E.saveTimer);
   E.saveTimer = setTimeout(() => flushSave(), 1200);
 }
-async function flushSave() {
+/** 保存。opts.thumbs: サムネイルも作る(ページ一覧・作品一覧へ戻る・アプリが裏に回るときなど)。
+ *  サムネイルは全部の線を描き直すので重い(実機で0.5秒近く)。描いている途中の保存(描いて1.2秒後)では作らず、
+ *  作るべきページを覚えておいて、しばらく(15秒)手を止めたときにまとめて作る */
+async function flushSave(opts = {}) {
   if (!E) return;
   const st = E;
   clearTimeout(st.saveTimer);
   if (st.saving) await st.saving;
-  if (!st.dirty.size && !st.docDirty) return;
+  const wantThumbs = !!opts.thumbs && st.thumbDirty.size > 0;
+  if (!st.dirty.size && !st.docDirty && !wantThumbs) return;
   const ids = [...st.dirty].filter((id) => st.doc.pages.includes(id));
   const contentChanged = ids.length > 0 || st.syncDocDirty;
   st.dirty.clear();
@@ -836,17 +917,38 @@ async function flushSave() {
     const ps = st.pages.get(id);
     if (!ps?.strokes) continue;
     recs.push([id, { strokes: await persistStrokes(ps.strokes) }]);
-    thumbs.push([id, await makeThumb(id, ps)]);
+    st.thumbDirty.add(id);
   }
+  const thumbIds = [];
+  if (opts.thumbs) {
+    for (const id of [...st.thumbDirty]) {
+      st.thumbDirty.delete(id);
+      const ps = st.pages.get(id);
+      if (!ps?.strokes || !st.doc.pages.includes(id)) continue;
+      thumbs.push([id, await makeThumb(id, ps)]);
+      thumbIds.push(id);
+    }
+  } else if (st.thumbDirty.size) scheduleThumbs();
   st.saving = db.savePages(st.doc, recs, thumbs)
     .catch((err) => {
       console.error(err);
       for (const id of ids) st.dirty.add(id);
+      for (const id of thumbIds) st.thumbDirty.add(id);
       toast('保存に失敗した（容量不足かも）');
     })
     .finally(() => { st.saving = null; });
   await st.saving;
   if (contentChanged) { cloud.touch(); cloud.syncSoon(); }
+}
+/** しばらく手を止めたら、まだ作っていないサムネイルを作る(描いている最中なら待つ) */
+function scheduleThumbs() {
+  const st = E;
+  clearTimeout(st.thumbTimer);
+  st.thumbTimer = setTimeout(() => {
+    if (E !== st) return;
+    if (drawing || erasing || selOp) { scheduleThumbs(); return; }
+    flushSave({ thumbs: true });
+  }, 15000);
 }
 
 const THUMB_W = 200, THUMB_H = Math.round((THUMB_W * PAGE_H) / PAGE_W);
@@ -930,13 +1032,13 @@ function commitRaster(pageId, L, paint, box = null) {
   const ps = pageState(pageId);
   const before = ps.strokes;
   const after = base ? before.map((st) => (st === base ? obj : st)) : addStrokes(before, [obj]);
-  const c = caches.get(pageId), fresh = c && c.rev === ps.rev;
+  const fresh = isFresh(pageId);
   if (!setPageStrokes(pageId, after)) return null;
   // ページのキャッシュは変わった所だけ描き直す
-  if (fresh && box) { redrawRegion(c, after, box); c.rev = ps.rev; }
+  refreshCache(pageId, fresh, box);
   startEncode(obj);
   if (base) releaseRaster(base);
-  pushHistory([{ pageId, before, after }]);
+  pushHistory([{ pageId, before, after, rbox: box }]);
   requestRender();
   return obj;
 }
@@ -1160,12 +1262,17 @@ function cancelStroke() {
 /* ---- 消しゴム・ぼかし ----
    消しゴム: 線は線ごと/部分で消す。塗り・影・白(画像の段)は、円の中の画素を消す(ふちを少しずつ削れる)。
    ぼかし: 塗り・影・白の画素を、なぞった所だけぼかす(線画・文字は線データなのでぼかせない)。
-   どちらも、なぞっている間は段の作業用の画像を直接書き換え、離したときに1手の履歴にする */
+   どちらも、なぞっている間は段の作業用の画像を直接書き換え、離したときに1手の履歴にする。
+   ペンの動きでは通った所(円の中心)を貯めるだけにして、まとめて1フレームに1回処理する。
+   (円ごとにページのキャッシュを描き直していた頃は、1回の移動で段の画像まるごとを何十回も描いていて、
+   実機では重くて落ちることがあった) */
 function startErase(e, mode = 'erase') {
   clearSel();
   // cuts: 部分消しで塗りに当たった所。pageId -> { fills:Set, circles:[[x,y,r]] }。離したときにまとめて削る
   // work: 書き換え中の段の画像(rasterWork)
-  erasing = { id: e.pointerId, before: new Map(), work: new Map(), last: null, cx: e.clientX, cy: e.clientY, cuts: new Map(), mode };
+  // pending: まだ処理していない円の中心(world座標)。dirty: pageId -> 変わった範囲(page座標。取り消しで描き直す範囲)
+  erasing = { id: e.pointerId, before: new Map(), work: new Map(), last: null, cx: e.clientX, cy: e.clientY, cuts: new Map(), mode,
+    pending: [], dirty: new Map() };
   moveErase(e);
 }
 const isBlurTool = () => settings.tool === 'blur';
@@ -1173,130 +1280,174 @@ const brushRadius = (mode) => (mode === 'blur' ? settings.blur.size : settings.e
 function moveErase(e) {
   erasing.cx = e.clientX; erasing.cy = e.clientY;
   const evs = e.getCoalescedEvents?.() || [];
-  const blur = erasing.mode === 'blur';
   const r = brushRadius(erasing.mode);
   for (const ev of evs.length ? evs : [e]) {
     const [wx, wy] = toWorld(ev);
     const samples = erasing.last ? sweep(erasing.last[0], erasing.last[1], wx, wy, r) : [[wx, wy]];
-    for (const [x, y] of samples) (blur ? blurAt : eraseAt)(x, y, r);
+    for (const s of samples) erasing.pending.push(s);
     erasing.last = [wx, wy];
   }
   cursor = { x: e.clientX, y: e.clientY };
+  requestEraseFlush();
   requestLive();
 }
+let eraseQueued = false;
+function requestEraseFlush() {
+  if (eraseQueued) return;
+  eraseQueued = true;
+  requestAnimationFrame(flushErase);
+}
+/** 貯めた円をページごとにまとめて処理する(1フレームに1回) */
+function flushErase() {
+  eraseQueued = false;
+  const er = erasing;
+  if (!er || !er.pending.length) return;
+  const pts = er.pending;
+  er.pending = [];
+  const r = brushRadius(er.mode);
+  const byPage = new Map();
+  for (const [wx, wy] of pts) {
+    const hit = pageAt(wx, wy);
+    if (!hit) continue;
+    let a = byPage.get(hit.id);
+    if (!a) byPage.set(hit.id, (a = []));
+    a.push([wx, hit.y]);
+  }
+  for (const [pageId, circles] of byPage) {
+    if (!pageState(pageId).strokes) continue;
+    if (er.mode === 'blur') blurPage(er, pageId, circles, r);
+    else erasePage(er, pageId, circles, r);
+  }
+}
+/** 円の中心の並び → 円を全部含む矩形(page座標) */
+function circlesBox(circles, r) {
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [x, y] of circles) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  return [x0 - r, y0 - r, x1 + r, y1 + r];
+}
+/** なぞっている間の1回分の変化を画面に出す: rev を上げ、キャッシュと画面の、変わった所だけ描き直す */
+function erasedRegion(er, pageId, fresh, region) {
+  const ps = pageState(pageId);
+  ps.rev++;
+  refreshCache(pageId, fresh, region);
+  er.dirty.set(pageId, unionOf(er.dirty.get(pageId), region));
+  paintView(pageId, region);
+}
 /** ぼかし: 対象の段(全部なら塗り・影・白)の、円の中の画素をぼかす */
-function blurAt(wx, wy, r) {
-  const hit = pageAt(wx, wy);
-  if (!hit) return;
-  const ps = pageState(hit.id);
-  if (!ps.strokes) return;
+function blurPage(er, pageId, circles, r) {
+  const fresh = isFresh(pageId);
   const T = settings.blur.target;
   let any = false;
   for (const L of T === 'all' ? RASTER_LAYERS : [T]) {
-    const obj = rasterWork(erasing, hit.id, L);
+    const obj = rasterWork(er, pageId, L);
     if (!obj) continue;
-    blurDab(obj.cv, wx, hit.y, r, settings.blur.str);
+    for (const [x, y] of circles) blurDab(obj.cv, x, y, r, settings.blur.str);
     any = true;
   }
   if (!any) return;
-  const oldRev = ps.rev;
-  ps.rev++;
-  const c = caches.get(hit.id);
   const m = settings.blur.str * 3 + 2;
-  if (c && c.rev === oldRev) { redrawRegion(c, ps.strokes, [wx - r - m, hit.y - r - m, wx + r + m, hit.y + r + m]); c.rev = ps.rev; }
-  requestRender();
+  const b = circlesBox(circles, r);
+  erasedRegion(er, pageId, fresh, [b[0] - m, b[1] - m, b[2] + m, b[3] + m]);
 }
-function eraseAt(wx, wy, r) {
-  const hit = pageAt(wx, wy);
-  if (!hit) return;
-  const ps = pageState(hit.id);
-  if (!ps.strokes) return;
-  const x = wx, y = hit.y;
+function erasePage(er, pageId, circles, r) {
+  const ps = pageState(pageId);
+  const fresh = isFresh(pageId);
   const part = settings.eraserMode === 'part';
   const only = eraseLayer();
-  // 塗り・影・白(画像の段): 円の中の画素を消す。前の版の線データは、ここで画像に焼き込んでから消す
-  let rregion = null;
+  const fb = circlesBox(circles, r); // この回に通った範囲
+  let region = null;
+  // 塗り・影・白(画像の段): 円をまとめた形で、段ごとに1回で消す。前の版の線データは、ここで画像に焼き込んでから消す
+  let path = null;
   for (const L of only ? (isRasterLayer(only) ? [only] : []) : RASTER_LAYERS) {
-    const obj = rasterWork(erasing, hit.id, L);
+    const obj = rasterWork(er, pageId, L);
     if (!obj) continue;
-    eraseDab(obj.cv, x, y, r);
-    rregion = [x - r - 2, y - r - 2, x + r + 2, y + r + 2];
+    if (!path) {
+      path = new Path2D();
+      for (const [x, y] of circles) { path.moveTo(x + r, y); path.arc(x, y, r, 0, Math.PI * 2); }
+    }
+    erasePath(obj.cv, path);
+    region = [fb[0] - 2, fb[1] - 2, fb[2] + 2, fb[3] + 2];
   }
   let changed = false;
-  let region = rregion;
   const out = [];
   let cut = null;
   for (const st of ps.strokes) {
-    if (st.k === 'i' || st.k === 'r') { out.push(st); continue; } // 画像は消しゴムでは消さない(選択して削除)。画像の段は上で
-    if (only && layerOf(st) !== only) { out.push(st); continue; } // 対象でないレイヤーは消さない
+    // 画像は消しゴムでは消さない(選択して削除)。画像の段は上で。対象でないレイヤー・通った所に掛からない線はそのまま
+    if (st.k === 'i' || st.k === 'r' || (only && layerOf(st) !== only) || !bboxHit(bbox(st), fb[0], fb[1], fb[2], fb[3])) {
+      out.push(st);
+      continue;
+    }
     if (part && st.k === 'f') {
-      // 塗りはここでは配列から外さず、当たった円を覚えておく(見た目は applyCuts で抜く)
-      if (hitStroke(st, x, y, r)) {
+      // 塗りはここでは配列から外さず、当たった円を覚えておく(見た目は描くときに、その塗りだけを円で抜く)
+      const hits = circles.filter(([x, y]) => hitStroke(st, x, y, r));
+      if (hits.length) {
         if (!cut) {
-          cut = erasing.cuts.get(hit.id);
-          if (!cut) { cut = { fills: new Set(), circles: [] }; erasing.cuts.set(hit.id, cut); }
-          cut.circles.push([x, y, r]);
+          cut = er.cuts.get(pageId);
+          if (!cut) { cut = { fills: new Set(), circles: [], seen: new Set() }; er.cuts.set(pageId, cut); }
         }
         cut.fills.add(st);
+        for (const h of hits) {
+          if (cut.seen.has(h)) continue; // 同じ円をほかの塗りのために2回覚えない
+          cut.seen.add(h);
+          cut.circles.push([h[0], h[1], r]);
+        }
+        region = unionOf(region, circlesBox(hits, r + 2));
       }
       out.push(st);
       continue;
     }
+    let pieces = null;
     if (part) {
-      const res = eraseSplit(st, x, y, r);
-      if (res === null) { out.push(st); continue; }
-      out.push(...res);
-    } else {
-      if (!hitStroke(st, x, y, r)) { out.push(st); continue; }
-    }
+      let cur = [st];
+      for (const [x, y] of circles) {
+        const next = [];
+        let hit = false;
+        for (const q of cur) {
+          const res = eraseSplit(q, x, y, r);
+          if (res === null) next.push(q); else { next.push(...res); hit = true; }
+        }
+        if (hit) pieces = next;
+        cur = next;
+        if (!cur.length) break;
+      }
+      if (!pieces) { out.push(st); continue; }
+      out.push(...pieces);
+    } else if (!circles.some(([x, y]) => hitStroke(st, x, y, r))) { out.push(st); continue; }
     changed = true;
-    const b = bbox(st);
-    region = region ? [Math.min(region[0], b[0]), Math.min(region[1], b[1]), Math.max(region[2], b[2]), Math.max(region[3], b[3])] : b.slice();
+    // 部分消しは切れ目のまわりだけ、線ごと消しは線まるごとが変わる
+    region = unionOf(region, part ? splitBox(st, circles, r) : bbox(st));
   }
-  if (cut) {
-    if (!erasing.before.has(hit.id)) erasing.before.set(hit.id, ps.strokes);
-    const c = caches.get(hit.id);
-    if (c && c.rev === ps.rev && !changed) {
-      c.ctx.save();
-      c.ctx.setTransform(c.scale, 0, 0, c.scale, 0, 0);
-      applyCuts(c.ctx, hit.id, [[x, y, r]]);
-      c.ctx.restore();
-    }
-    requestRender();
-  }
-  if (!changed && !rregion) return;
-  if (!erasing.before.has(hit.id)) erasing.before.set(hit.id, ps.strokes);
-  if (changed) ps.strokes = out;
-  const oldRev = ps.rev;
-  ps.rev++;
-  const c = caches.get(hit.id);
-  if (c && c.rev === oldRev) {
-    redrawRegion(c, ps.strokes, region);
-    c.rev = ps.rev;
-  }
-  if (changed) markDirty(hit.id);
-  requestRender();
+  if (!region) return;
+  if (!er.before.has(pageId)) er.before.set(pageId, ps.strokes);
+  if (changed) { ps.strokes = out; markDirty(pageId); }
+  erasedRegion(er, pageId, fresh, region);
 }
 function endErase() {
   const er = erasing;
-  // 塗りの部分消し: 通った円の分を塗りから削った新しい塗りに差し替える
+  flushErase(); // まだ処理していない円を反映
+  erasing = null; // ここから先は、消しゴムで当たった塗りを抜いて描かない
+  // 塗りの部分消し: 通った円の分を塗りから削った新しい塗りに差し替え、その範囲だけ描き直す
   for (const [pageId, cut] of er.cuts) {
     const ps = pageState(pageId);
     if (!ps.strokes) continue;
+    const fresh = isFresh(pageId);
     const next = [];
+    let box = null;
     for (const st of ps.strokes) {
       if (!cut.fills.has(st)) { next.push(st); continue; }
+      box = unionOf(box, bbox(st));
       const rest = subtractCircles(st, cut.circles.filter(([cx, cy, r]) => hitStroke(st, cx, cy, r)), PAGE_W, PAGE_H);
       if (rest) next.push(rest);
     }
     ps.strokes = next;
     ps.rev++;
+    refreshCache(pageId, fresh, box);
+    er.dirty.set(pageId, unionOf(er.dirty.get(pageId), box));
     markDirty(pageId);
   }
   finishRasterWork(er);
-  erasing = null;
-  if (er.cuts.size || er.work.size) requestRender();
-  const entries = [...er.before].map(([pageId, before]) => ({ pageId, before, after: pageState(pageId).strokes }));
+  if (er.cuts.size) requestRender();
+  const entries = [...er.before].map(([pageId, before]) => ({ pageId, before, after: pageState(pageId).strokes, rbox: er.dirty.get(pageId) || null }));
   pushHistory(entries);
   requestLive();
 }
@@ -1636,7 +1787,9 @@ function duplicateSel() {
 function addToPage(pageId, news, bottom = false) {
   const before = pageState(pageId).strokes;
   const after = addStrokes(before, news, bottom);
+  const fresh = isFresh(pageId);
   if (!setPageStrokes(pageId, after)) return false;
+  refreshCache(pageId, fresh, unionBox(news)); // 足した線の所だけ描き直す
   pushHistory([{ pageId, before, after }]);
   requestRender();
   return true;
@@ -1674,11 +1827,21 @@ async function doFill(wx, wy) {
   const strokes = ps.strokes;
   await ensureImages(strokes); // 画像の線も境目として使う
   if (ps.strokes !== strokes) return; // 待っている間に変わった
-  const f = bucketFill(fillRefs(strokes), PAGE_W, PAGE_H, hit.x, hit.y, fillColor(), settings.fill.e);
-  if (!f) return;
   const L = settings.fill.layer;
-  if (isRasterLayer(L)) commitRaster(hit.id, L, (g) => paintInto(g, f), bbox(f)); // 塗り・影・白: 段の画像に塗り込む
-  else addToPage(hit.id, [toFillLayer(f)]);
+  if (isRasterLayer(L)) {
+    // 塗り・影・白: 段と同じ半分の解像度で範囲を求め、その画素をそのまま段に塗る(輪郭のベクターは作らない)
+    const m = bucketPixels(fillRefs(strokes), PAGE_W, PAGE_H, hit.x, hit.y, fillColor(), settings.fill.e, RS);
+    if (!m) return;
+    commitRaster(hit.id, L, (g) => {
+      g.save();
+      g.setTransform(1, 0, 0, 1, 0, 0);
+      g.drawImage(m.img, m.x, m.y);
+      g.restore();
+    }, m.box);
+    return;
+  }
+  const f = bucketFill(fillRefs(strokes), PAGE_W, PAGE_H, hit.x, hit.y, fillColor(), settings.fill.e);
+  if (f) addToPage(hit.id, [toFillLayer(f)]);
 }
 /* 塗りつぶしのレイヤー:
    線画 … 線画レイヤーを見て、線画レイヤーに塗る(今までどおり)
@@ -1868,20 +2031,6 @@ window.addEventListener('paste', (e) => {
   if (f) { e.preventDefault(); importImage(f); }
 });
 $('selClear').addEventListener('click', clearSel);
-
-/** 消しゴムで塗りに当たった所を、表示の上だけ抜く(離すまでの見た目)。
- *  circles を渡せばその円だけ、無ければそのページで覚えている円を全部 */
-function applyCuts(ctx, pageId, circles) {
-  const cut = erasing?.cuts.get(pageId);
-  if (!cut) return;
-  ctx.save();
-  ctx.globalCompositeOperation = 'destination-out';
-  ctx.beginPath();
-  for (const [x, y, r] of circles || cut.circles) { ctx.moveTo(x + r, y); ctx.arc(x, y, r, 0, Math.PI * 2); }
-  ctx.fillStyle = '#000';
-  ctx.fill();
-  ctx.restore();
-}
 
 /* ---- 指(スクロール・ズーム・タップでundo) ---- */
 function touchInfo() {
@@ -2737,7 +2886,7 @@ let pgSelectMode = false;
 const pgSelected = new Set(); // ページID
 
 async function openPagesDialog() {
-  await flushSave();
+  await flushSave({ thumbs: true });
   pgSelectMode = false;
   pgSelected.clear();
   await renderPageGrid();
@@ -2967,7 +3116,7 @@ function showPageMenu(i, x, y) {
 }
 async function afterPageOp({ regrid = true } = {}) {
   markDocDirty();
-  await flushSave();
+  await flushSave({ thumbs: true });
   if (regrid && $('pagesDlg').open) await renderPageGrid();
   clampCam();
   shownNav = '';
@@ -3074,7 +3223,7 @@ function xferCard(label, sub, docId, pageId, onClick) {
   return el;
 }
 async function openXfer(mode) {
-  await flushSave();
+  await flushSave({ thumbs: true });
   xfer.mode = mode;
   xfer.src = null;
   xfer.picked.clear();
@@ -3163,7 +3312,7 @@ $('xferGo').addEventListener('click', async () => {
 async function sendPages(target) {
   const ids = E.doc.pages.filter((id) => pgSelected.has(id));
   if (!ids.length) return;
-  await flushSave();
+  await flushSave({ thumbs: true });
   if (!target) {
     const title = await askName('新しいネーム', `${E.doc.title}（抜き出し）`, '作る');
     if (title === null) return;
@@ -3689,7 +3838,7 @@ async function closeDoc() {
   clearSel();
   E.doc.lastPage = currentPage();
   E.docDirty = true;
-  await flushSave();
+  await flushSave({ thumbs: true });
   discardEditor();
   cloud.syncNow();
 }
@@ -3730,13 +3879,13 @@ document.addEventListener('visibilitychange', () => {
     if (E) {
       E.doc.lastPage = currentPage();
       E.docDirty = true;
-      flushSave().then(() => cloud.syncNow());
+      flushSave({ thumbs: true }).then(() => cloud.syncNow());
     } else cloud.syncNow();
   } else {
     cloud.syncNow(); // 戻ってきたら、ほかの端末の変更を取り込む
   }
 });
-window.addEventListener('pagehide', () => { if (E) flushSave(); });
+window.addEventListener('pagehide', () => { if (E) flushSave({ thumbs: true }); });
 new ResizeObserver(() => resize()).observe(stage);
 window.addEventListener('resize', () => resize());
 
@@ -3818,4 +3967,4 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
 window.__nbReady = true; // 起動完了(index.html の起動失敗チェック用)
 
 // テスト用フック
-window.__nb = { get E() { return E; }, cam, settings, flushSave, caches };
+window.__nb = { get E() { return E; }, cam, settings, flushSave, caches, redrawRegion, paintView };

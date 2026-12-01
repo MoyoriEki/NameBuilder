@@ -5,7 +5,7 @@
    - 範囲(マスク)の輪郭をたどってベクターの多角形にし、点を間引いて「塗り」として保存する
      (線と同じく、選択して移動・拡大縮小・undo・同期ができる)
    ============================================================ */
-import { drawStrokes, makeFill, fillPath } from './ink.js?v=31';
+import { drawStrokes, makeFill, fillPath } from './ink.js?v=32';
 
 const TOL = 24; // タップした色との差がこれ以内なら同じ色とみなす(0..255)
 
@@ -20,19 +20,24 @@ function release() {
   if (refCanvas) refCanvas.width = refCanvas.height = 0;
 }
 
-/** バケツ: strokes(参照するレイヤーの線だけを渡す)を背景白で描き、(x,y) から塗る範囲を求める。
- *  戻り値は塗りのストローク(範囲が無ければ null。どのレイヤーに置くかは呼ぶ側で付ける) */
-export function bucketFill(strokes, W, H, x, y, color, expand) {
-  x = Math.floor(x); y = Math.floor(y);
-  if (x < 0 || y < 0 || x >= W || y >= H) return null;
-  const cv = canvasOf(W, H);
+/** 参照する線を背景白で描いた画像の画素(scale 倍の解像度) */
+function renderRefs(strokes, W, H, scale) {
+  const w = Math.ceil(W * scale), h = Math.ceil(H * scale);
+  const cv = canvasOf(w, h);
   const ctx = cv.getContext('2d', { willReadFrequently: true });
   ctx.setTransform(1, 0, 0, 1, 0, 0);
   ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, W, H);
+  ctx.fillRect(0, 0, w, h);
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
   drawStrokes(ctx, strokes);
-  const data = ctx.getImageData(0, 0, W, H).data;
+  const data = ctx.getImageData(0, 0, w, h).data;
   release();
+  return { data, w, h };
+}
+/** (x,y)(画素)から同じ色の範囲を広げ、expand 画素だけ広げたマスクを返す。
+ *  戻り値 { m: Uint8Array(bw*bh), bx0, by0, bw, bh }(マスクは外接矩形の大きさ)。範囲が無ければ null */
+function floodRegion(data, W, H, x, y, expand) {
+  if (x < 0 || y < 0 || x >= W || y >= H) return null;
   // 同じ色の範囲(4近傍のスキャンライン塗り)
   const mask = new Uint8Array(W * H);
   const s0 = (y * W + x) * 4;
@@ -74,8 +79,42 @@ export function bucketFill(strokes, W, H, x, y, color, expand) {
     for (let xx = x0; xx <= x1; xx++) if (mask[src + xx]) m[dst + xx] = 1;
   }
   if (e) m = dilate(m, bw, bh, e);
-  const contours = traceMask(m, bw, bh, bx0, by0);
+  return { m, bx0, by0, bw, bh };
+}
+
+/** バケツ: strokes(参照するレイヤーの線だけを渡す)を背景白で描き、(x,y) から塗る範囲を求める。
+ *  戻り値は塗りのストローク(範囲が無ければ null。どのレイヤーに置くかは呼ぶ側で付ける) */
+export function bucketFill(strokes, W, H, x, y, color, expand) {
+  x = Math.floor(x); y = Math.floor(y);
+  if (x < 0 || y < 0 || x >= W || y >= H) return null;
+  const { data } = renderRefs(strokes, W, H, 1);
+  const f = floodRegion(data, W, H, x, y, expand);
+  if (!f) return null;
+  const contours = traceMask(f.m, f.bw, f.bh, f.bx0, f.by0);
   return contours.length ? makeFill(color, contours) : null;
+}
+
+/** バケツ(塗り・影・白の段へ): 段と同じ解像度(scale 倍)で範囲を求め、塗る画素を色付きの画像で返す。
+ *  輪郭のベクターは作らない(段は画像なので、そのまま画素を塗ればよい。等倍で輪郭を作るより計算もメモリも約1/4)。
+ *  はみ出しは段の画素で最低1(線のきわの、線が少し掛かった画素まで塗る。これより広げると線の中まで乗算が掛かって筋が見える)
+ *  戻り値 { img: キャンバス(範囲の外接矩形の大きさ), x, y: 段の画素での左上, box: page座標の外接矩形 }。範囲が無ければ null */
+export function bucketPixels(strokes, W, H, x, y, color, expand, scale) {
+  if (x < 0 || y < 0 || x >= W || y >= H) return null;
+  const { data, w, h } = renderRefs(strokes, W, H, scale);
+  const f = floodRegion(data, w, h, Math.min(w - 1, Math.floor(x * scale)), Math.min(h - 1, Math.floor(y * scale)), Math.max(1, expand * scale));
+  if (!f) return null;
+  const n = parseInt(color.slice(1), 16);
+  const img = document.createElement('canvas');
+  img.width = f.bw; img.height = f.bh;
+  const g = img.getContext('2d');
+  const id = g.createImageData(f.bw, f.bh);
+  const px = new Uint32Array(id.data.buffer);
+  // ImageData は R,G,B,A の順(リトルエンディアンの Uint32 では A<<24 | B<<16 | G<<8 | R)
+  const v = ((0xff << 24) | ((n & 255) << 16) | (((n >> 8) & 255) << 8) | ((n >> 16) & 255)) >>> 0;
+  const m = f.m;
+  for (let i = 0; i < m.length; i++) if (m[i]) px[i] = v;
+  g.putImageData(id, 0, 0);
+  return { img, x: f.bx0, y: f.by0, box: [f.bx0 / scale, f.by0 / scale, (f.bx0 + f.bw) / scale, (f.by0 + f.bh) / scale] };
 }
 
 /** 多角形(page座標 [[x,y], …])をそのまま塗る(範囲選択の塗りつぶし。線は見ない) */
