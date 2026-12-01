@@ -6,15 +6,15 @@
    - 描画中の線だけは重ねキャンバス(#live)に描き、
      ペンを離したらページのキャッシュへ焼き込む
    ============================================================ */
-import * as db from './db.js?v=32';
+import * as db from './db.js?v=33';
 import { drawStroke, drawStrokes, drawImageIn, addStrokes, drawLiveStroke, drawLiveText, isOpacityStroke, opacityAt, bbox, bboxHit, hitStroke, eraseSplit, splitBox, sweep,
   fractionInPoly, topStrokeAt, unionBox, transformStroke, pointInPoly, strokePath,
   ensureImages, setImageReady, makeImage, sprayer, seededRandom, primeDots,
-  makeRaster, rasterSource, startEncode, releaseRaster, adoptRasters, persistStrokes, paintInto } from './ink.js?v=32';
-import { RS, layerCanvas, copyLayer, pageCtx, erasePath, blurDab, extractPoly, clearPoly, pasteFloat } from './raster.js?v=32';
-import { bucketFill, bucketPixels, polygonFill, subtractCircles } from './fill.js?v=32';
-import { pngWithDpi, makeZip } from './zip.js?v=32';
-import * as cloud from './cloud.js?v=32';
+  makeRaster, rasterSource, startEncode, releaseRaster, adoptRasters, persistStrokes, paintInto } from './ink.js?v=33';
+import { RS, layerCanvas, copyLayer, pageCtx, erasePath, blurDab, extractPoly, clearPoly, pasteFloat } from './raster.js?v=33';
+import { bucketFill, bucketPixels, polygonFill, subtractCircles } from './fill.js?v=33';
+import { pngWithDpi, makeZip } from './zip.js?v=33';
+import * as cloud from './cloud.js?v=33';
 
 const PAGE_W = 2508, PAGE_H = 3541, DPI = 350;
 const GAP = 140;                 // ページ間の隙間(page-px)
@@ -532,8 +532,10 @@ function drawPage(ctx, i, ox, oy, k, only = null) {
       drawOpts(id, ps, [vx0, vy0, vx1, vy1]));
     ctx.restore();
   } else {
-    // キャッシュの1画素 = ページの 1/scale 画素(描いたときと同じ倍率)で置く
-    drawImageIn(ctx, c.canvas, ox, oy, c.canvas.width / c.scale, c.canvas.height / c.scale, only);
+    // キャッシュの1画素 = ページの 1/scale 画素(描いたときと同じ倍率)で置く。
+    // only は page座標、ここは world座標(ページの左上が ox, oy)なので足して渡す
+    drawImageIn(ctx, c.canvas, ox, oy, c.canvas.width / c.scale, c.canvas.height / c.scale,
+      only && [only[0] + ox, only[1] + oy, only[2] + ox, only[3] + oy]);
   }
 }
 
