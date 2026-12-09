@@ -324,6 +324,16 @@ function bitmapOf(st) {
   }
   return null;
 }
+/** 展開した画像(ImageBitmap)を手放す。同期で取り込んだページのサムネイルを作った後など、
+ *  もう表示しない線に使う(段1枚で約9MB。GCまで残るとAndroidではメモリが足りなくなる) */
+export function freeImages(strokes) {
+  for (const st of strokes) {
+    if (!st.img || (st.k !== 'i' && st.k !== 'r')) continue;
+    const bm = bitmaps.get(st.img);
+    if (bm && !(bm instanceof Promise) && bm !== 'bad') bm.close?.();
+    bitmaps.delete(st.img);
+  }
+}
 /** 画像(取り込んだ画像・画像の段)を全部読み込んでおく(書き出し・塗りつぶし・ページを開く前に) */
 export function ensureImages(strokes, rastersOnly = false) {
   const waits = [];

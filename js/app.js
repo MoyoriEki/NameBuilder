@@ -6,15 +6,15 @@
    - 描画中の線だけは重ねキャンバス(#live)に描き、
      ペンを離したらページのキャッシュへ焼き込む
    ============================================================ */
-import * as db from './db.js?v=33';
+import * as db from './db.js?v=34';
 import { drawStroke, drawStrokes, drawImageIn, addStrokes, drawLiveStroke, drawLiveText, isOpacityStroke, opacityAt, bbox, bboxHit, hitStroke, eraseSplit, splitBox, sweep,
   fractionInPoly, topStrokeAt, unionBox, transformStroke, pointInPoly, strokePath,
-  ensureImages, setImageReady, makeImage, sprayer, seededRandom, primeDots,
-  makeRaster, rasterSource, startEncode, releaseRaster, adoptRasters, persistStrokes, paintInto } from './ink.js?v=33';
-import { RS, layerCanvas, copyLayer, pageCtx, erasePath, blurDab, extractPoly, clearPoly, pasteFloat } from './raster.js?v=33';
-import { bucketFill, bucketPixels, polygonFill, subtractCircles } from './fill.js?v=33';
-import { pngWithDpi, makeZip } from './zip.js?v=33';
-import * as cloud from './cloud.js?v=33';
+  ensureImages, freeImages, setImageReady, makeImage, sprayer, seededRandom, primeDots,
+  makeRaster, rasterSource, startEncode, releaseRaster, adoptRasters, persistStrokes, paintInto } from './ink.js?v=34';
+import { RS, layerCanvas, copyLayer, pageCtx, erasePath, blurDab, extractPoly, clearPoly, pasteFloat } from './raster.js?v=34';
+import { bucketFill, bucketPixels, polygonFill, subtractCircles } from './fill.js?v=34';
+import { pngWithDpi, makeZip } from './zip.js?v=34';
+import * as cloud from './cloud.js?v=34';
 
 const PAGE_W = 2508, PAGE_H = 3541, DPI = 350;
 const GAP = 140;                 // ページ間の隙間(page-px)
@@ -3906,7 +3906,10 @@ cloud.initCloud({
     discardEditor(true);
     openDoc(docId).then(() => { if (E) { showPage(page); toast('ほかの端末の変更を取り込んだ'); } });
   },
-  makeThumb: (strokes) => makeThumb(null, { strokes }),
+  // 取り込んだページのサムネイル。作ったら展開した画像はすぐ手放す(続けて何ページも取り込むとメモリが足りなくなる)
+  makeThumb: async (strokes) => {
+    try { return await makeThumb(null, { strokes }); } finally { freeImages(strokes); }
+  },
   changed: () => { if (!E) renderList(); updateSyncUI(); },
 });
 let lastCloud = cloud.status();
