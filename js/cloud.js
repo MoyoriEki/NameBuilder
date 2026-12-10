@@ -12,12 +12,17 @@
    - 競合(同じ作品を両方の端末で変えた): どちらも捨てない。
      Dropbox側の版を「（別端末の版）」として別作品に取り込み、こちらの版で上書きする
    ============================================================ */
-import * as db from './db.js?v=33';
-import { rasterBlob } from './ink.js?v=33';
+import * as db from './db.js?v=34';
+import { rasterBlob } from './ink.js?v=34';
 
 const BASE = '/NameBuilder';
 const PREFIX = 'namebuilder';
 const TOMB_KEY = 'nb_tombstones';   // 削除したがDropboxからまだ消せていない作品ID
+const DEVICE_KEY = 'nb_device';     // この端末の印(doc.json に書いて、自分が上げた版を見分ける)
+const NET_PARALLEL = 6;             // 同時に走らせる通信の上限(全体)
+const PULL_PARALLEL = 4;            // 1作品のページのダウンロードを同時にいくつ
+const PUSH_PARALLEL = 3;            // 1作品のページのアップロードを同時にいくつ(多すぎるとDropboxが too_many_write_operations を返す)
+const DOC_PARALLEL = 3;             // 作品を同時にいくつ取り込む/上げる
 
 let storage = null;
 let hooks = null;
@@ -26,6 +31,7 @@ let state = 'off';      // off | idle | syncing | error | offline
 let lastError = '';
 let phase = '';         // syncing 中の段階: pull(取り込み) | push(アップロード) | delete(削除の反映)
 let lastSyncAt = 0;     // 最後に同期が最後まで成功した時刻
+let failures = 0;       // 続けて失敗した回数(自動でやり直す間隔を延ばす)
 const listeners = new Set();
 
 /* ---------------- 公開API ---------------- */
@@ -48,12 +54,13 @@ export function initCloud(h) {
     setState('off');
     return;
   }
-  storage.on('connected', () => { setState('idle'); syncNow(); });
+  // 保存済みのトークンで復帰したときは、起動時の同期がもう走っている(二度目の一覧取得を省く)
+  storage.on('connected', () => { setState('idle'); if (!running) syncNow(); });
   storage.on('disconnected', () => setState('off'));
   storage.on('error', (e) => { console.warn('[sync]', e); });
   setState(storage.isConnected ? 'idle' : 'off');
   if (storage.isConnected) queueMicrotask(() => syncNow());
-  window.addEventListener('online', () => syncNow());
+  window.addEventListener('online', () => { failures = 0; syncNow(); });
   window.addEventListener('offline', () => setState('offline'));
 }
 
@@ -116,11 +123,12 @@ export function syncNow() {
         setPhase('delete');
         await processTombstones();
         setPhase('pull');
-        await pullAll();
+        const remote = await pullAll();
         setPhase('push');
-        await pushAll();
+        await pushAll(remote);
         lastError = '';
         lastSyncAt = Date.now();
+        failures = 0;
         phase = '';
         setState('idle');
       } catch (e) {
@@ -128,6 +136,10 @@ export function syncNow() {
         lastError = String(e?.message || e).slice(0, 300);
         phase = '';
         setState('error');
+        // 通信が切れた・混んでいた等は、少し待って自動でやり直す(15秒 → 30秒 → … 最大5分)。
+        // 以前はエラーのまま、次に描くか手で「今すぐ同期」するまで止まっていた
+        failures++;
+        if (connected() && !isPermanent(e)) retryLater(Math.min(300000, 15000 * 2 ** (failures - 1)));
         break;
       }
     } while (again);
@@ -154,6 +166,79 @@ export function connect() { storage?._ui?._onBtnClick ? storage._ui._onBtnClick(
 export function disconnect() { storage?.disconnect(); }
 
 /* ---------------- 内部 ---------------- */
+function retryLater(ms) {
+  clearTimeout(timer);
+  timer = setTimeout(() => syncNow(), ms);
+}
+
+/* ---- 通信 ----
+   storage-bridge の fetch にはタイムアウトが無い。Androidではアプリが裏に回ると通信が止まったまま戻らないことがあり、
+   同期がずっと「同期中」のまま・次の同期も始まらない、になっていた。
+   ここで時間を区切り、通信が切れた・混んでいた(429/5xx)ときは少し待って2回までやり直す */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+function withTimeout(p, ms) {
+  let t;
+  return Promise.race([
+    p,
+    new Promise((_, rej) => { t = setTimeout(() => rej(new Error('タイムアウト（通信が返ってこない）')), ms); }),
+  ]).finally(() => clearTimeout(t));
+}
+/** やり直しても無駄なエラー(無い・認証が切れた・名前が不正・容量不足) */
+function isPermanent(e) {
+  const m = String(e?.message || e);
+  return /not_found|セッション切れ|再認証|再接続|conflict|malformed_path|disallowed_name|insufficient_space|invalid_access_token|ページデータの形式/.test(m);
+}
+/** Dropbox が「何秒後に」と言ってきたら(429)その秒数 */
+function retryAfterMs(e) {
+  const m = /"retry_after"\s*:\s*(\d+(?:\.\d+)?)/.exec(String(e?.message || e));
+  return m ? Math.min(30000, parseFloat(m[1]) * 1000) : 0;
+}
+let netBusy = 0;
+const netWait = [];
+async function netSlot(fn) {
+  if (netBusy >= NET_PARALLEL) await new Promise((r) => netWait.push(r));
+  netBusy++;
+  try { return await fn(); } finally { netBusy--; netWait.shift()?.(); }
+}
+async function net(fn, ms = 30000, tries = 3) {
+  for (let i = 0; ; i++) {
+    try {
+      return await netSlot(() => withTimeout(fn(), ms));
+    } catch (e) {
+      if (i + 1 >= tries || isPermanent(e) || !navigator.onLine) throw e;
+      await sleep(retryAfterMs(e) || 800 * 3 ** i + Math.random() * 400);
+    }
+  }
+}
+const apiFetch = (endpoint, body) => net(() => storage._apiFetch(endpoint, body));
+/** 大きいファイルは時間がかかるので、大きさに応じて待つ(20KB/秒でも終わる長さ) */
+const sizeMs = (bytes) => 30000 + (bytes || 0) / 20;
+const sbSave = (path, content) => net(() => storage.save(path, content), sizeMs(content?.size ?? content?.length));
+const sbLoad = (path) => net(() => storage.load(path));
+const sbLoadBinary = (path) => net(() => storage.loadBinary(path), 120000);
+const sbDelete = (path) => net(() => storage.delete(path));
+
+/** items を同時に limit 個まで fn で処理する(結果は items と同じ順) */
+async function pool(items, limit, fn) {
+  const out = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    while (next < items.length) {
+      const i = next++;
+      out[i] = await fn(items[i], i);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, worker));
+  return out;
+}
+/** 重い処理(サムネイル)の合間に画面を動かす。裏に回っているときはタイマーが1秒以上に間引かれるので休まない */
+const breathe = () => (document.hidden ? Promise.resolve() : new Promise((r) => setTimeout(r, 0)));
+
+function deviceId() {
+  let id = localStorage.getItem(DEVICE_KEY);
+  if (!id) { id = uid('dev'); localStorage.setItem(DEVICE_KEY, id); }
+  return id;
+}
 /** 進み具合だけ変える(ランプの「取り込み中/アップロード中」用) */
 function setPhase(p) {
   phase = p;
@@ -189,10 +274,10 @@ async function listRemote() {
   const base = storage._basePath ?? BASE;
   let entries = [];
   try {
-    let d = await storage._apiFetch('files/list_folder', { path: base, recursive: true });
+    let d = await apiFetch('files/list_folder', { path: base, recursive: true });
     entries = d.entries;
     while (d.has_more) {
-      d = await storage._apiFetch('files/list_folder/continue', { cursor: d.cursor });
+      d = await apiFetch('files/list_folder/continue', { cursor: d.cursor });
       entries = entries.concat(d.entries);
     }
   } catch (e) {
@@ -215,24 +300,14 @@ async function listRemote() {
   return out;
 }
 
-async function getMetaRev(path) {
-  try {
-    const m = await storage._apiFetch('files/get_metadata', { path: storage._resolve(path) });
-    return m.rev;
-  } catch (e) {
-    if (isNotFound(e)) return null;
-    throw e;
-  }
-}
-
 async function processTombstones() {
   const t = tombstones();
   if (!t.length) return;
   const rest = [];
   for (const id of t) {
     try {
-      try { await storage.delete(id); } catch (e) { if (!isNotFound(e)) throw e; }
-      await storage.save(`_deleted/${id}`, '');
+      try { await sbDelete(id); } catch (e) { if (!isNotFound(e)) throw e; }
+      await sbSave(`_deleted/${id}`, '');
     } catch (_) { rest.push(id); }
   }
   saveTombstones(rest);
@@ -242,11 +317,8 @@ async function processTombstones() {
 async function pullAll() {
   const remote = await listRemote();
   const tomb = new Set(tombstones());
-  let changed = false;
-  for (const [docId, info] of remote) {
-    if (tomb.has(docId)) continue;
-    changed = (await pullDoc(docId, info)) || changed;
-  }
+  const todo = [...remote].filter(([docId]) => !tomb.has(docId));
+  let changed = (await pool(todo, DOC_PARALLEL, ([docId, info]) => pullDoc(docId, info))).some(Boolean);
   // 以前は上がっていたのにDropboxから消えた作品。
   // 削除の目印があれば「ほかの端末で削除された」としてこちらも消す。
   // 目印が無い(フォルダごと消えた・名前が変わった等)ときは、消さずに上げ直す(安全側)
@@ -266,6 +338,7 @@ async function pullAll() {
     changed = true;
   }
   if (changed) hooks.changed?.();
+  return remote;
 }
 
 /** @returns 変化があったか */
@@ -274,6 +347,19 @@ async function pullDoc(docId, info) {
   if (!local) { await importRemote(docId, info, docId, ''); return true; }
   if (local.sync?.docRev === info.docRev) return false;
   if (!isDirty(local)) return applyRemote(local, info);
+  // Dropbox の版がこの端末が上げたもの(上げ終わったのに返事を受け取れなかった。Androidで裏に回ったとき等)なら、
+  // 競合ではない。手元の方が新しいか同じなので、そのまま上げ直す。
+  // 以前はこれも競合として「（別端末の版）」を作っていた
+  if (local.sync?.docRev) {
+    let json = null;
+    try { json = JSON.parse(await sbLoad(`${docId}/doc.json`)); } catch (e) { if (!isNotFound(e)) throw e; }
+    if (json && json.by === deviceId()) {
+      // ページの版は覚え直さない(未同期のページはどうせ上げ直す。ほかのページは、ほかの端末の変更かもしれない)
+      local.sync.docRev = info.docRev;
+      await db.putDoc(local);
+      return false;
+    }
+  }
   // 競合: Dropbox側の版を別作品として取り込み、こちらの版で上書きする
   const stamp = new Date().toLocaleString('ja-JP', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
   await importRemote(docId, info, uid('doc'), `（別端末の版 ${stamp}）`);
@@ -285,7 +371,7 @@ async function pullDoc(docId, info) {
 }
 
 async function importRemote(srcId, info, newId, suffix) {
-  const json = JSON.parse(await storage.load(`${srcId}/doc.json`));
+  const json = JSON.parse(await sbLoad(`${srcId}/doc.json`));
   const same = newId === srcId;
   const doc = {
     id: newId,
@@ -299,25 +385,30 @@ async function importRemote(srcId, info, newId, suffix) {
   };
   if (!doc.pages.length) doc.pages.push(uid('pg'));
   await db.putDoc(doc);
-  for (const pid of doc.pages) {
+  // ページは同時にいくつかダウンロードし、届いたものから(1枚ずつ)サムネイルを作って保存する
+  let chain = Promise.resolve();
+  await pool(doc.pages, PULL_PARALLEL, async (pid) => {
     const rev = info.pages.get(pid);
     const strokes = rev ? await downloadPage(srcId, pid) : [];
-    await db.savePages(doc, [[pid, { strokes }]], [[pid, await hooks.makeThumb(strokes)]]);
-    if (same && rev) doc.sync.pageRev[pid] = rev;
-  }
+    chain = chain.then(async () => {
+      await db.savePages(doc, [[pid, { strokes }]], [[pid, await hooks.makeThumb(strokes)]]);
+      if (same && rev) doc.sync.pageRev[pid] = rev;
+      await breathe();
+    });
+    await chain;
+  });
   if (!same) noteLocalChange(doc, doc.pages, true); // 別作品として上げ直す
   await db.putDoc(doc);
 }
 
 async function applyRemote(local, info) {
-  const json = JSON.parse(await storage.load(`${local.id}/doc.json`));
+  const json = JSON.parse(await sbLoad(`${local.id}/doc.json`));
   const pages = Array.isArray(json.pages) && json.pages.length ? json.pages : local.pages;
-  const fetched = [];
-  for (const pid of pages) {
+  const want = pages.filter((pid) => {
     const rev = info.pages.get(pid);
-    if (!rev || rev === local.sync.pageRev[pid]) continue;
-    fetched.push([pid, rev, await downloadPage(local.id, pid)]);
-  }
+    return rev && rev !== local.sync.pageRev[pid];
+  });
+  const fetched = await pool(want, PULL_PARALLEL, async (pid) => [pid, info.pages.get(pid), await downloadPage(local.id, pid)]);
   // ダウンロード中に描き始めていたら差し替えない(次の同期で競合として扱う)
   const open = hooks.openDoc();
   const isOpen = open && open.id === local.id;
@@ -325,6 +416,7 @@ async function applyRemote(local, info) {
   for (const [pid, rev, strokes] of fetched) {
     await db.savePages(local, [[pid, { strokes }]], [[pid, await hooks.makeThumb(strokes)]]);
     local.sync.pageRev[pid] = rev;
+    await breathe();
   }
   for (const pid of local.pages) {
     if (!pages.includes(pid)) { await db.deletePageData(local.id, pid); delete local.sync.pageRev[pid]; }
@@ -343,23 +435,24 @@ async function applyRemote(local, info) {
   return true;
 }
 
-/* ---- 上げる ---- */
-async function pushAll() {
-  for (const doc of await db.listDocs()) {
+/* ---- 上げる ----
+   remote = 直前の取り込みで取った Dropbox の一覧。取り込みでこちらの docRev は Dropbox と揃っているので、
+   作品ごとに版を問い合わせ直さない(以前は作品ごとに1回ずつ get_metadata していた) */
+async function pushAll(remote) {
+  await pool(await db.listDocs(), DOC_PARALLEL, async (doc) => {
     const d = await getLocalDoc(doc.id);
-    if (d && isDirty(d)) await pushDoc(d);
-  }
+    if (d && isDirty(d)) await pushDoc(d, remote);
+  });
 }
 
-async function pushDoc(doc) {
+async function pushDoc(doc, remote) {
   const s = ensureSync(doc);
   if (s.docRev) {
-    const rev = await getMetaRev(`${doc.id}/doc.json`);
-    if (rev && rev !== s.docRev) {
-      // 最後に取り込んだ後でほかの端末が上げていた → 取り込み(競合処理)を先に
-      const remote = await listRemote();
-      if (remote.has(doc.id)) await pullDoc(doc.id, remote.get(doc.id));
-    } else if (!rev) {
+    const r = remote.get(doc.id);
+    if (r && r.docRev !== s.docRev) {
+      // 取り込みの後で変わった(取り込みの途中に描き始めた等) → 取り込み(競合処理)を先に
+      await pullDoc(doc.id, r);
+    } else if (!r) {
       s.docRev = null;
     }
   }
@@ -370,23 +463,24 @@ async function pushDoc(doc) {
   }
   const snapPages = { ...s.dirtyPages };
   const snapDoc = s.docDirty;
-  for (const pid of Object.keys(snapPages)) {
+  // ページは同時にいくつか上げる。doc.json(ページの並び)はページが全部上がってから最後に
+  await pool(Object.keys(snapPages), PUSH_PARALLEL, async (pid) => {
     if (doc.pages.includes(pid)) {
       const strokes = hooks.openStrokes(doc, pid) || (await db.getPage(doc.id, pid))?.strokes || [];
-      const res = await storage.save(`${doc.id}/pages/${pid}.nbp`, await encodePage(strokes));
+      const res = await sbSave(`${doc.id}/pages/${pid}.nbp`, await encodePage(strokes));
       s.pageRev[pid] = res.rev;
     }
     if (s.dirtyPages[pid] === snapPages[pid]) delete s.dirtyPages[pid];
-  }
-  const res = await storage.save(`${doc.id}/doc.json`, JSON.stringify(remoteJson(doc)));
+  });
+  const res = await sbSave(`${doc.id}/doc.json`, JSON.stringify(remoteJson(doc)));
   s.docRev = res.rev;
   if (s.docDirty === snapDoc) s.docDirty = 0;
   // 消したページのファイルをDropboxからも消す
-  for (const pid of Object.keys(s.pageRev)) {
-    if (doc.pages.includes(pid)) continue;
-    try { await storage.delete(`${doc.id}/pages/${pid}.nbp`); } catch (e) { if (!isNotFound(e)) continue; }
+  const gone = Object.keys(s.pageRev).filter((pid) => !doc.pages.includes(pid));
+  await pool(gone, PUSH_PARALLEL, async (pid) => {
+    try { await sbDelete(`${doc.id}/pages/${pid}.nbp`); } catch (e) { if (!isNotFound(e)) return; }
     delete s.pageRev[pid];
-  }
+  });
   await db.putDoc(doc);
 }
 
@@ -395,12 +489,13 @@ function remoteJson(doc) {
     format: 'namebuilder', version: 1,
     id: doc.id, title: doc.title, createdAt: doc.createdAt, updatedAt: doc.updatedAt,
     w: doc.w, h: doc.h, pages: doc.pages,
+    by: deviceId(), // 上げた端末(返事を受け取れなかった自分の版を、ほかの端末の変更と間違えないため)
   };
 }
 
 async function downloadPage(docId, pid) {
   try {
-    return await decodePage(await storage.loadBinary(`${docId}/pages/${pid}.nbp`));
+    return await decodePage(await sbLoadBinary(`${docId}/pages/${pid}.nbp`));
   } catch (e) {
     if (isNotFound(e)) return [];
     throw e;
@@ -473,7 +568,9 @@ export async function encodePage(strokes) {
   }
   let off = head + pad + n * 5;
   for (const b of imgs) if (b) { new Uint8Array(buf, off, b.byteLength).set(new Uint8Array(b)); off += b.byteLength; }
-  if (typeof CompressionStream === 'function') {
+  // 塗り・影・白(PNG)や画像が大半のページは gzip しない。PNG はもう縮まないので、時間(特にAndroid)だけかかる。
+  // 生のままの形式('NBP1')は前から読めるので、古い版とも互換
+  if (typeof CompressionStream === 'function' && imgBytes < buf.byteLength / 2) {
     const gz = await new Response(new Blob([buf]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
     const out = new Uint8Array(4 + gz.byteLength);
     new DataView(out.buffer).setUint32(0, MAGIC_GZ, true);
